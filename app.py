@@ -479,7 +479,8 @@ def wait_one(pid: str, timeout=900, cancel=None) -> dict:
     raise RuntimeError("等待超时")
 
 
-def build_pe_graph(prompt: str, kind: str, refs: list[str], thinking: bool = False) -> dict:
+def build_pe_graph(prompt: str, kind: str, refs: list[str],
+                   thinking: bool = False, seed: int = 42) -> dict:
     """PE 提示词增强图：CLIPLoader(PE) → TextGenerate → PreviewAny。
 
     PreviewAny 会把文本放进 history 的 outputs.text，用它取回增强结果。
@@ -489,14 +490,17 @@ def build_pe_graph(prompt: str, kind: str, refs: list[str], thinking: bool = Fal
         "1": {"class_type": "CLIPLoader",
               "inputs": {"clip_name": pe, "type": "stable_diffusion", "device": "default"}},
         "2": {"class_type": "TextGenerate", "inputs": {
-            "clip": ["1", 0], "prompt": prompt, "max_length": 1024,
+            "clip": ["1", 0], "prompt": prompt,
+            # 1024 足够，且更省时。注意别盲目调大：PE-I2I 偶尔先写长篇英文思考，
+            # 额度越大思考越长，反而把中文描述挤到更后面（实测 2048 仍被思考吃满）。
+            "max_length": 1024,
             "sampling_mode": "on",
             "sampling_mode.temperature": 0.3 if kind == "i2i" else 0.7,
             "sampling_mode.top_k": 20,
             "sampling_mode.top_p": 0.95,
             "sampling_mode.min_p": 0.0,
             "sampling_mode.repetition_penalty": 1.05,
-            "sampling_mode.seed": 42,
+            "sampling_mode.seed": seed,
             "sampling_mode.presence_penalty": 1.5,
             "thinking": thinking,
             "use_default_template": True, "mtp": "auto",
@@ -510,13 +514,24 @@ def build_pe_graph(prompt: str, kind: str, refs: list[str], thinking: bool = Fal
 
 
 def looks_broken(text: str) -> bool:
-    """PE 偶发退化（重复词、过短）。检测到就丢弃，不覆盖用户原文。"""
+    """PE 偶发退化（重复词、过短、退化乱码）。检测到就丢弃，不覆盖用户原文。"""
     if len(text) < 25:
         return True
     for n in (8, 16, 32):
         grams = [text[i:i + n] for i in range(0, max(1, len(text) - n), n)]
         if len(grams) >= 3 and len(set(grams)) / len(grams) < 0.3:
             return True
+    # 退化乱码：实测遇过  `" " the a a, a a,, a a " " " " ...`
+    # 特征是没有一个像样的词，标点/引号/单字母占比极高。
+    words = re.findall(r"[A-Za-z]{2,}", text)
+    if len(text) > 200:
+        junk = sum(1 for w in words if len(w) <= 2)
+        if words and junk / len(words) > 0.6:
+            return True
+        # 短词反复出现（a a a / 的的的）也是退化
+        if len(words) >= 30 and len({w.lower() for w in words}) / len(words) < 0.15:
+            return True
+    return False
     return False
 
 
@@ -558,6 +573,110 @@ def lost_literal(original: str, enhanced: str) -> str | None:
         if frag not in enhanced:
             return frag
     return None
+
+
+THINK_RE = re.compile(r"<think\s*>(.*?)(?:</think\s*>|$)", re.S | re.I)
+# 思维链里"最终答案"的候选中文段：至少 40 字连续中文（含中文标点）
+CN_BLOCK_RE = re.compile(r"[\u4e00-\u9fa5，。、；：！？「」（）%]{40,}")
+# 中英混杂时，用"引号包起来的中文段"当答案：'...描述。"'
+QUOTED_CN_RE = re.compile(r'"([^"\n]{40,})"')
+# 思维链里的"小标题"：正常描述不会出现这些行首标签
+COT_MARKERS = ("首先分析", "接下来", "任务：", "构图：", "动作姿态", "风格：",
+               "背景：", "光线：", "细节：", "草拟：", "现在写出最终提示词",
+               "输出语言：", "画面描述结构", "需要明确说明", "注意：", "两人站位")
+
+
+def _cot_score(s: str) -> int:
+    """数一数像不像思维链。正常描述的分段很少，思维链会把这些标签摆一遍。"""
+    return sum(s.count(k) for k in COT_MARKERS)
+
+
+def _cn_ratio(s: str) -> float:
+    if not s:
+        return 0.0
+    return len(re.findall(r"[\u4e00-\u9fa5]", s)) / len(s)
+
+
+def strip_thinking(text: str) -> str:
+    """把 PE 的文本整理成「只有描述」的一段中文。
+
+    PE-I2I 的产出形态（全部是实测抓到的）：
+
+      A. `... </think> 描述`                       正常闭合 → 切掉前面
+      B. `"描述"\\n\\nWait, the user said ...`       先给完整答案，再自言自语
+                                                  → 取第一个引号包住的中文块
+      C. `" <think> The user's ...`                纯英文思考，末尾才有中文
+                                                  → 从截断的思考里捞中文段
+      D. 干净的一段中文                             原样返回
+      E. **纯中文思维链**（无标签、无引号）           按小标题判出来，抽最后那段
+         例：`"将图一和图二生成一张合照"——但实际只上传了一张...`
+             `首先分析输入图片：... 任务：... 构图：... 现在写出最终提示词...`
+
+    形态 E 最容易漏：它整段都是中文，靠"中文占比高"根本判不出来，
+    只能数 `任务：`/`构图：`/`草拟：` 这类小标题。
+
+    返回空串表示整段只有思考、捞不到描述。
+    """
+    s = (text or "").strip()
+    if not s:
+        return ""
+
+    # 形态 A：有闭合 </think>，标签之后就是描述
+    m = THINK_RE.search(s)
+    if m and "</think" in m.group(0).lower():
+        return _clean_quotes((s[:m.start()] + s[m.end():]).strip())
+
+    # 形态 B：答案被引号包着 + 后面跟着自言自语
+    q = QUOTED_CN_RE.search(s)
+    if q and _cn_ratio(q.group(1)) > 0.5:
+        return _clean_quotes(q.group(1))
+
+    # 形态 E：思维链。小标题越多越确定，≥2 个基本不会误判
+    if _cot_score(s) >= 2:
+        # 思维链里若有「草拟：」分隔，后面的就是成品（可能还被截断）
+        tail = s.split("草拟", 1)[-1] if "草拟" in s else s
+        got = _last_cn_block(tail)
+        if got:
+            return _clean_quotes(got)
+        return _clean_quotes(_last_cn_block(s))
+
+    # 形态 C/D：没有闭合标签。若整体已经是中文为主，原样返回（清理首尾）
+    if _cn_ratio(s) > 0.35:
+        return _clean_quotes(s)
+
+    # 剩下的就是"英文思考里夹着中文结论"
+    return _clean_quotes(_last_cn_block(s))
+
+
+def _looks_cut(s: str) -> bool:
+    """判断描述是不是被 max_length 截断了（末尾没有收尾标点）。
+
+    合格的中文画面描述一定以句号/感叹号/引号收尾；半截话通常停在
+    「双手轻柔地抬至胸前」这种位置。
+    """
+    s = (s or "").strip()
+    if not s:
+        return True
+    return s[-1] not in "。！？…」』）)"'"\"'
+
+
+def _last_cn_block(s: str) -> str:
+    """取最靠后、最长的一段中文。
+
+    思维链通常会先写草稿、再写最终版，最后一个像样的中文段往往就是答案。
+    注意正则不跨英文：`<Picture 1>` 会把段落切开，所以只在末尾几段里挑。
+    """
+    blocks = [b.group() for b in CN_BLOCK_RE.finditer(s)]
+    if not blocks:
+        return ""
+    return max(blocks[-3:], key=len)
+
+
+def _clean_quotes(s: str) -> str:
+    s = (s or "").strip()
+    s = re.sub(r'^["\'“”\s]+', "", s)
+    s = re.sub(r'["\'“”\s]+$', "", s)
+    return s
 
 
 def unwrap_pe_json(text: str) -> str:
@@ -1105,19 +1224,47 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:             # noqa: BLE001
                 return self._json(500, {"error": _friendly(exc)})
 
-            # PE 自带内容审查：拒绝时产出的是一段"我不能…"，必须当错误处理，
-            # 否则会被当成增强结果覆盖掉用户原文。
-            refusal = detect_refusal(text)
-            if refusal:
-                log("PE 拒绝：%s" % refusal[:120])
-                return self._json(422, {
-                    "refused": True,
-                    "error": "提示词增强被模型的安全策略拒绝了：%s" % refusal[:160],
-                    "detail": refusal,
-                })
+            # 拿不到干净描述时自动重试：PE-I2I 的输出随机性很大，
+            # 同一张图有时通篇英文自言自语（实测约 1/3），重抽一次多半就正常了。
+            raw, text, tries = "", "", 0
+            while tries < 2:
+                tries += 1
+                try:
+                    pid = submit_one(build_pe_graph(prompt, kind, refs, seed=42 + tries * 1013))
+                    raw = wait_text(pid)
+                except Exception as exc:         # noqa: BLE001
+                    return self._json(500, {"error": _friendly(exc)})
 
-            if looks_broken(text):
-                return self._json(502, {"error": "增强结果异常（重复或过短），已保留你的原文。再点一次试试。"})
+                # PE 自带内容审查：拒绝时产出的是一段"我不能…"，必须当错误处理，
+                # 否则会被当成增强结果覆盖掉用户原文。
+                refusal = detect_refusal(raw)
+                if refusal:
+                    log("PE 拒绝：%s" % refusal[:120])
+                    return self._json(422, {
+                        "refused": True,
+                        "error": "提示词增强被模型的安全策略拒绝了：%s" % refusal[:160],
+                        "detail": refusal,
+                    })
+
+                if looks_broken(raw):
+                    continue
+                got = strip_thinking(raw)
+                if not got:
+                    continue
+                # 被 max_length 截断的半句不要：模型整段都在思考时，
+                # 末尾那句草稿往往是半截的，重新采样通常更好。
+                if _looks_cut(got) and tries < 2:
+                    log("PE 结果被截断（%d 字，尾：%s），重新采样"
+                        % (len(got), got[-20:]))
+                    continue
+                text = got
+                break
+
+            if not text:
+                return self._json(502, {"error": "模型连续两次只输出了思考过程，没给出描述。再点一次试试。"})
+            if raw != text:
+                log("PE 输出含思维链，已剥离（%d 字 -> %d 字，第 %d 次）"
+                    % (len(raw), len(text), tries))
             text = unwrap_pe_json(text)
             gone = lost_literal(prompt, text)
             if gone:
