@@ -2,8 +2,8 @@
 setlocal
 cd /d "%~dp0"
 
-rem 定位 ComfyUI：优先环境变量 IMAGELAB_COMFY_HOME，
-rem 否则在本目录的同级找 ComfyUI_windows_portable / ComfyUI。
+rem Locate ComfyUI: prefer the IMAGELAB_COMFY_HOME environment variable,
+rem otherwise look for ComfyUI_windows_portable / ComfyUI beside this directory.
 if "%IMAGELAB_COMFY_HOME%"=="" set "IMAGELAB_COMFY_HOME=%~dp0..\ComfyUI_windows_portable"
 if not exist "%IMAGELAB_COMFY_HOME%\ComfyUI\main.py" if not exist "%IMAGELAB_COMFY_HOME%\main.py" set "IMAGELAB_COMFY_HOME=%~dp0..\ComfyUI"
 
