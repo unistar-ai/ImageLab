@@ -1103,7 +1103,14 @@ class Handler(BaseHTTPRequestHandler):
             if not n:
                 return self._json(400, {"error": "空文件"})
             raw = self.rfile.read(n)
-            name = safe_name(self.headers.get("X-Filename") or "ref.png")
+            # 前端把文件名做了百分号编码（HTTP 头放不下中文），这里解回来。
+            # 老客户端直接发原文时 unquote 对纯 ASCII 是幂等的。
+            raw_name = self.headers.get("X-Filename") or "ref.png"
+            try:
+                raw_name = urllib.parse.unquote(raw_name)
+            except Exception:                     # noqa: BLE001
+                pass
+            name = safe_name(raw_name)
             root, ext = os.path.splitext(name)
             if ext.lower() not in (".png", ".jpg", ".jpeg", ".webp"):
                 ext = ".png"

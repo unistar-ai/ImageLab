@@ -616,7 +616,9 @@ $('fileInput').onchange = async (e)=>{
     if (refs.length >= 10) { toast('最多 10 张参考图', true); break; }
     try{
       const buf = await f.arrayBuffer();
-      const r = await fetch('/api/upload', {method:'POST', headers:{'X-Filename': f.name, 'Content-Type':'application/octet-stream'}, body: buf});
+      // 文件名必须百分号编码：HTTP 头只能放 ISO-8859-1，中文文件名会让
+      // fetch 在构造 RequestInit 时就抛 "String contains non ISO-8859-1 code point"。
+      const r = await fetch('/api/upload', {method:'POST', headers:{'X-Filename': encodeURIComponent(f.name), 'Content-Type':'application/octet-stream'}, body: buf});
       const j = await r.json();
       if (!r.ok) throw new Error(j.error || '上传失败');
       refs.push({name: j.name, url: '/api/view?type=input&filename=' + encodeURIComponent(j.name) + '&t=' + Date.now()});
