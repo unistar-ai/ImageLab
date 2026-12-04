@@ -102,9 +102,9 @@ ENGINE_DEFS = {
         "builder": "qwen_image_21",
         "unet": ["qwen_image_2.1_int8_convrot.safetensors"],
         "min_bytes": 6_500_000_000,
-        "defaults": {"width": 1024, "height": 1024, "steps": 20},
+        "defaults": {"width": 1024, "height": 1024, "steps": 25},
         "caps": {"refs": True, "encoder": True, "pe": True},
-        "note": "标准版，20–25 步，质量优先",
+        "note": "标准版，20–30 步，质量优先",
     },
     "qwen-image-2.1-turbo": {
         "name": "Qwen-Image 2.1 Turbo",
